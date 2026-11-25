@@ -545,6 +545,8 @@ def evaluate(
                 "ppv": metrics.positive_predictive_value_cm(cm=cm),
                 "npv": metrics.negative_predictive_value_cm(cm=cm),
                 "f1": metrics.f1_cm(cm=cm),
+                "base_rate": _y_true.mean(),
+                "n": len(_y_true),
             }
         else:
             return {
@@ -557,6 +559,8 @@ def evaluate(
                 "ppv": np.nan,
                 "npv": np.nan,
                 "f1": np.nan,
+                "base_rate": _y_true.mean(),
+                "n": len(_y_true),
             }
 
     bs = metrics.Bootstrapping(y_true, y_hat, y_pred, fn=compute_metrics)
