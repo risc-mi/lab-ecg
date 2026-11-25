@@ -372,6 +372,163 @@ def resample_eav(
     return out
 
 
+def fit_platt_scaling(
+    y_true: np.ndarray, y_hat: np.ndarray, reg: float = 1.0, max_iter: int = 100, tol: float = 1e-9
+) -> tuple[float, float]:
+    """Fit Platt's sigmoid calibration (Platt, 1999, "Probabilistic outputs for support vector machines").
+
+    Model:  y_cal = sigmoid(A * logit(y_hat) + B)
+    (A, B) are fit by minimizing the binomial negative log-likelihood using Newton's method, with a Gaussian (L2) prior
+    to guard against overfitting.
+
+    Parameters
+    ----------
+    y_true
+        Ground-truth labels, array-like of shape `(N,)`.
+    y_hat
+        Raw model output (logits), array-like of shape `(N,)`.
+    reg
+        Regularization strength.
+    max_iter
+        Maximum number of iterations.
+    tol
+        Numerical tolerance.
+
+    Returns
+    -------
+    (A, B) : tuple
+        Fitted sigmoid parameters.
+    """
+    y_true = np.asarray(y_true, dtype=float)
+
+    n_pos = y_true.sum()
+    n_neg = len(y_true) - n_pos
+
+    # Platt's soft targets (avoid the degenerate 0/1 targets that cause
+    # overconfident fits when the classifier is collinear on true/false)
+    t = np.where(y_true > 0, (n_pos + 1.0) / (n_pos + 2.0), 1.0 / (n_neg + 2.0))
+
+    A, B = 0.0, 0.0
+    for _ in range(max_iter):
+        q = 1.0 / (1.0 + np.exp(-(A * y_hat + B)))  # current calibrated probs
+        r = q - t  # residual
+
+        gA = r @ y_hat + reg * A  # dNLL/dA
+        gB = r.sum() + reg * B  # dNLL/dB
+
+        w = q * (1.0 - q)  # curvature weights
+        hAA = (w * y_hat * y_hat).sum() + reg
+        hBB = w.sum() + reg
+        hAB = (w * y_hat).sum()
+        det = hAA * hBB - hAB * hAB
+
+        dA = -(hBB * gA - hAB * gB) / det  # Newton step
+        dB = -(-hAB * gA + hAA * gB) / det
+        A += dA
+        B += dB
+        if max(abs(dA), abs(dB)) < tol:
+            break
+
+    return A, B  # transformed logits are `A * raw_logits + B`
+
+
+def decision_threshold(y_true, y_hat, method: str = "se_eq_sp", target: float = 0.9) -> float:
+    """Select a decision threshold (i.e., operating point).
+
+    Parameters
+    ----------
+    y_true
+        Ground-truth labels, array-like of shape `(N,)`.
+    y_hat
+        Model output (logits), array-like of shape `(N,)`. Can be calibrated.
+    method
+        Strategy for determining the decision threshold. Possible values are:
+        * "se_eq_sp": choose threshold such that sensitivity equals specificity.
+        * "rule_out": choose threshold such that specificity is maximal, as long as sensitivity >= `target`.
+        * "rule_in": choose threshold such that sensitivity is maximal, as long as specificity >= `target`.
+    target
+        Target values for sensitivity/specificity if `method` is "rule_out" or "rule_in".
+
+    Returns
+    -------
+    threshold
+        Decision threshold. All predictions with `y_hat > threshold` are positive, all others are negative.
+    """
+    if method in ("se_eq_sp", "neutral"):
+        from sklearn.metrics import roc_curve
+
+        fpr, tpr, t = roc_curve(y_true, y_hat)
+        return t[np.argmin(np.abs(tpr + fpr - 1))]
+
+    idx = np.argsort(-y_hat, kind="stable")  # descending scores
+    ys = y_true[idx]
+    sc = y_hat[idx]
+
+    P = ys.sum()
+    N = ys.size - P
+
+    tp = np.cumsum(ys)  # true positives at each cutoff
+    fp = np.cumsum(1 - ys)  # false positives
+    se = tp / max(P, 1)
+    sp = 1 - fp / N
+
+    # keep one operating point per unique score value
+    keep = np.empty(sc.size, dtype=bool)
+    keep[0] = True
+    keep[1:] = sc[1:] != sc[:-1]
+    sc_u = sc[keep]
+    se_u = se[keep]
+    sp_u = sp[keep]
+
+    if method == "rule_out":  # avoid missing positive cases, accept false alarms
+        ok = np.flatnonzero(se_u >= target)
+        i = ok[int(np.argmax(sp_u[ok]))]
+    elif method == "rule_in":
+        ok = np.flatnonzero(sp_u >= target)
+        i = ok[int(np.argmax(se_u[ok]))]
+    else:
+        raise ValueError(f"unknown method: {method}")
+    return sc_u[i + 1] if i + 1 < len(sc_u) else sc_u[-1]
+
+
+def logistic(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -20, 20)))
+
+
+def expected_calibration_error(
+    y_true: np.ndarray, y_hat: np.ndarray, strategy: str = "uniform", n_bins: int = 10
+) -> float:
+    if (y_hat < 0.0).any() or (y_hat > 1.0).any():
+        y_hat = logistic(y_hat)
+
+    if strategy == "quantile":  # Determine bin edges by distribution of data
+        quantiles = np.linspace(0, 1, n_bins + 1)
+        bins = np.percentile(y_hat, quantiles * 100)
+    elif strategy == "uniform":
+        bins = np.linspace(0.0, 1.0, n_bins + 1)
+    else:
+        raise ValueError("Invalid entry to 'strategy' input. Strategy must be either 'quantile' or 'uniform'.")
+
+    binids = np.searchsorted(bins[1:-1], y_hat)
+
+    bin_sums = np.bincount(binids, weights=y_hat, minlength=n_bins)
+    bin_true = np.bincount(binids, weights=y_true, minlength=n_bins)
+    bin_total = np.bincount(binids, minlength=n_bins)
+
+    nonzero = bin_total != 0
+    prob_true = bin_true[nonzero] / bin_total[nonzero]
+    prob_pred = bin_sums[nonzero] / bin_total[nonzero]
+    weight = bin_total[nonzero] / bin_total.sum()
+
+    return (np.abs(prob_true - prob_pred) * weight).sum()
+
+
+def brier_loss(y_true: np.ndarray, y_hat: np.ndarray) -> float:
+    if (y_hat < 0.0).any() or (y_hat > 1.0).any():
+        y_hat = logistic(y_hat)
+    return metrics.brier_loss(y_true, y_hat)
+
+
 def evaluate(
     y_true: np.ndarray, y_hat: np.ndarray, y_pred: np.ndarray, n_repetitions: int = 1000
 ) -> metrics.Bootstrapping:
@@ -381,6 +538,8 @@ def evaluate(
             return {
                 "auroc": metrics.roc_auc(_y_true, _y_hat),
                 "ap": metrics.average_precision(_y_true, _y_hat),
+                "brier": brier_loss(_y_true, _y_hat),
+                "ece": expected_calibration_error(_y_true, _y_hat),
                 "sens": metrics.sensitivity_cm(cm=cm),
                 "spec": metrics.specificity_cm(cm=cm),
                 "ppv": metrics.positive_predictive_value_cm(cm=cm),
@@ -391,6 +550,8 @@ def evaluate(
             return {
                 "auroc": np.nan,
                 "ap": np.nan,
+                "brier": np.nan,
+                "ece": np.nan,
                 "sens": np.nan,
                 "spec": np.nan,
                 "ppv": np.nan,
