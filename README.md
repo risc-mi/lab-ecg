@@ -28,7 +28,7 @@ Run the notebooks in this order:
 1. **prepare_mimic4.ipynb** — attach restricted MIMIC-IV clinical data (demographics, laboratory values, specimen types) to `data/mimic4_samples_pre.h5`, producing `data/mimic4_samples.h5`; then build `data/mimic4_signals.h5` from MIMIC-IV-ECG.
 2. **prepare_mimic3.ipynb** — the MIMIC-III analogue for external validation, producing `data/mimic3_samples.h5`.
 3. **train.ipynb** — train a model (`xresnet1d101` by default, or `kwon`) on MIMIC-IV for a parameter/threshold target of your choice; checkpoints and `params.yaml` are written to `checkpoints/`.
-4. **evaluate.ipynb** — evaluate a trained model on held-out test data from MIMIC-IV or MIMIC-III, including bootstrapped confidence intervals and gradient-based saliency maps.
+4. **evaluate.ipynb** — evaluate a trained model on held-out test data from MIMIC-IV or MIMIC-III, including calibration, bootstrapped confidence intervals, subgroup analyses and gradient-based saliency maps.
 5. **forecast.ipynb** — *optional* non-ECG baseline that predicts the (ab)normality of the current value from the last measurement of the same parameter taken 2–36 hours earlier.
 
 ## Key Results
